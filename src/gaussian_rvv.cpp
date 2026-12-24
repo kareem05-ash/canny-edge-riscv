@@ -500,13 +500,29 @@ static void rvv_sep_horiz(const uint8_t* __restrict__ src,
         const uint8_t* row = src + y * W;
         int16_t*       out = tmp + y * W;
 
-        int x = 0;
-        while (x < W) {
+        auto scalar_px = [&](int px) {
+            int32_t acc = 0;
+            for (int kx = -GAUSS_RADIUS; kx <= GAUSS_RADIUS; ++kx) {
+                int sx = px + kx;
+                int32_t pixel = (sx >= 0 && sx < W) ? (int32_t)row[sx] : 0;
+                acc += pixel * (int32_t)KFLAT_1D[kx + GAUSS_RADIUS];
+            }
+            out[px] = static_cast<int16_t>((acc * FP_MULT_SEP) >> FP_SHIFT_SEP);
+        };
+
+        const int left_end = (W < GAUSS_RADIUS) ? W : GAUSS_RADIUS;
+        for (int px = 0; px < left_end; ++px) {
+            scalar_px(px);
+        }
+
+        int x = GAUSS_RADIUS;
+        const int vec_end = W - GAUSS_RADIUS;
+        while (x < vec_end) {
             // [intrinsic: vsetvl_e8m1]
             // (1) Sets vl for u8 elements with LMUL=1.
             // (2) LMUL=1 so widening u8→u16→i32 stays within m4 accumulator.
             // (3) At VLEN=256 vl=32; at VLEN=512 vl=64.  Code is identical.
-            size_t vl = __riscv_vsetvl_e8m1((size_t)(W - x));
+            size_t vl = __riscv_vsetvl_e8m1((size_t)(vec_end - x));
 
             // [intrinsic: vmv_v_x_i32m4]
             // (1) Broadcasts scalar 0 into vl i32 lanes — initialises accumulator.
@@ -515,59 +531,32 @@ static void rvv_sep_horiz(const uint8_t* __restrict__ src,
             vint32m4_t acc = __riscv_vmv_v_x_i32m4(0, vl);
 
             for (int kx = -GAUSS_RADIUS; kx <= GAUSS_RADIUS; ++kx) {
-                int sx = x + kx;
+                // Interior range [GAUSS_RADIUS, W - GAUSS_RADIUS): all vl loads are in-bounds.
+                const uint8_t* src_ptr = row + (x + kx);
 
-                // Border / tail tap: any element of this strip could be
-                // out-of-bounds for this kx.  Use a scalar scratch buffer.
-                // This fires at most GAUSS_RADIUS times per row — negligible.
-                if (sx < 0 || sx + (int)vl - 1 >= W) {
-                    int32_t scratch[64]; // vl ≤ 64 (VLEN=512, e8m1)
-                    int32_t coeff32 = (int32_t)KFLAT_1D[kx + GAUSS_RADIUS];
-                    for (size_t i = 0; i < vl; ++i) {
-                        int px = x + (int)i + kx;
-                        int32_t pixel = (px >= 0 && px < W) ? (int32_t)row[px] : 0;
-                        scratch[i] = pixel * coeff32;
-                    }
-                    // [intrinsic: vle32_v_i32m4]
-                    // (1) Loads vl precomputed scalar tap products into a vector.
-                    // (2) LMUL=4 to match acc type.
-                    // (3) scratch is stack-allocated; valid at any VLEN.
-                    vint32m4_t vtap = __riscv_vle32_v_i32m4(scratch, vl);
+                // [intrinsic: vle8_v_u8m1]
+                // (1) Loads vl consecutive u8 pixels for this kernel tap.
+                // (2) LMUL=1 — start of widening chain; m1 doubles to m2 then m4.
+                // (3) At VLEN=256: vl=32 pixels in one instruction.
+                vuint8m1_t vu8 = __riscv_vle8_v_u8m1(src_ptr, vl);
 
-                    // [intrinsic: vadd_vv_i32m4]
-                    // (1) Element-wise adds scratch tap products into accumulator.
-                    // (2) LMUL=4 — both operands are i32m4.
-                    // (3) VLEN-agnostic; vl determines active lanes.
-                    acc = __riscv_vadd_vv_i32m4(acc, vtap, vl);
+                // [intrinsic: vzext_vf2_u16m2]
+                // (1) Zero-extends each u8 pixel to u16.  LMUL doubles: m1→m2.
+                // (2) Required before vwmacc which expects 16-bit inputs.
+                // (3) Width doubles; vl unchanged.  VLEN-agnostic.
+                vuint16m2_t vu16 = __riscv_vzext_vf2_u16m2(vu8, vl);
 
-                } else {
-                    // Interior tap: all vl loads are in-bounds → pure RVV path.
-                    const uint8_t* src_ptr = row + sx;
-
-                    // [intrinsic: vle8_v_u8m1]
-                    // (1) Loads vl consecutive u8 pixels for this kernel tap.
-                    // (2) LMUL=1 — start of widening chain; m1 doubles to m2 then m4.
-                    // (3) At VLEN=256: vl=32 pixels in one instruction.
-                    vuint8m1_t vu8 = __riscv_vle8_v_u8m1(src_ptr, vl);
-
-                    // [intrinsic: vzext_vf2_u16m2]
-                    // (1) Zero-extends each u8 pixel to u16.  LMUL doubles: m1→m2.
-                    // (2) Required before vwmacc which expects 16-bit inputs.
-                    // (3) Width doubles; vl unchanged.  VLEN-agnostic.
-                    vuint16m2_t vu16 = __riscv_vzext_vf2_u16m2(vu8, vl);
-
-                    // [intrinsic: vwmacc_vx_i32m4]
-                    // (1) Widening multiply-accumulate: acc[i] += coeff × vu16[i].
-                    //     16-bit × scalar → 32-bit accumulator in one fused op.
-                    // (2) Accumulator is i32m4 — result of widening i16m2 by ×2.
-                    // (3) At different VLEN: vl changes; acc stays i32m4.
-                    int16_t coeff = KFLAT_1D[kx + GAUSS_RADIUS];
-                    acc = __riscv_vwmacc_vx_i32m4(
-                            acc,
-                            coeff,
-                            __riscv_vreinterpret_v_u16m2_i16m2(vu16),
-                            vl);
-                }
+                // [intrinsic: vwmacc_vx_i32m4]
+                // (1) Widening multiply-accumulate: acc[i] += coeff × vu16[i].
+                //     16-bit × scalar → 32-bit accumulator in one fused op.
+                // (2) Accumulator is i32m4 — result of widening i16m2 by ×2.
+                // (3) At different VLEN: vl changes; acc stays i32m4.
+                int16_t coeff = KFLAT_1D[kx + GAUSS_RADIUS];
+                acc = __riscv_vwmacc_vx_i32m4(
+                        acc,
+                        coeff,
+                        __riscv_vreinterpret_v_u16m2_i16m2(vu16),
+                        vl);
             }
 
             // Fixed-point divide by 17: (sum × 3855) >> 16
@@ -600,6 +589,11 @@ static void rvv_sep_horiz(const uint8_t* __restrict__ src,
             __riscv_vse16_v_i16m2(out + x, vi16, vl);
 
             x += (int)vl;
+        }
+
+        const int right_start = (left_end > vec_end) ? left_end : vec_end;
+        for (int px = right_start; px < W; ++px) {
+            scalar_px(px);
         }
     }
 }
